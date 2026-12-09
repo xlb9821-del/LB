@@ -1,0 +1,231 @@
+"""A task gets its own signed, challenge-bound permit over the production TLS connection."""
+import base64
+from datetime import datetime, timezone
+import hashlib
+import http.client
+import json
+import secrets
+import ssl
+import threading
+import time
+
+from cryptography.exceptions import InvalidSignature
+
+from .protected_content import TRUST, activate, unpack_signed
+
+MAX_LEASE_MS = 10000
+DENIED = {
+    "replaced": "登录已失效（异地登录或会话被撤销）",
+    "expired": "会员已到期",
+    "inactive": "会员未开通",
+    "frozen": "账号已冻结",
+    "waiting": "等待上一台设备的授权结束",
+    "signedOut": "账号已退出登录",
+}
+DESKTOP_STOPS = {
+    **DENIED, "manual": "手动停止任务", "exit": "寮伴客户端已关闭",
+    "suspend": "电脑进入休眠", "reload": "寮伴窗口已重新加载",
+    "renderer": "寮伴界面进程异常退出", "disconnect": "模拟器连接已断开",
+    "emulator_stopped": "MuMu 报告模拟器已停止", "address_changed": "模拟器连接地址已变化",
+    "queue_error": "任务队列发生异常", "invalid": "会员心跳校验失败",
+    "network_expired": "会员心跳重试未恢复，授权已到期",
+    "lease_expired": "桌面会员授权已到期，未及时取得新授权",
+    "legacy": "会员账号需要重新绑定",
+}
+
+
+def run_authorization(cancel, pause_file, stopped=False):
+    """Read diagnostics only at the end. The sidecar never grants permission."""
+    result, auth = {}, {}
+    cause = None
+    if pause_file is not None:
+        try:
+            row = json.loads(pause_file.with_suffix(".auth").read_bytes())
+            if isinstance(row, dict):
+                if isinstance(row.get("cause"), str):
+                    cause = row["cause"]
+                auth["desktop"] = {k: row[k] for k in ("lastSuccessAt", "lastFailureAt", "lastFailure")
+                                   if isinstance(row.get(k), str)}
+                auth["desktop"].update({k: row[k] for k in ("retryCount", "consecutiveFailures", "leaseMs")
+                                        if type(row.get(k)) is int})
+                if cause in DENIED and cause != "signedOut":
+                    auth["desktop"].update(lastFailure=DENIED[cause], lastFailureAt=row.get("stoppedAt"),
+                                           consecutiveFailures=auth["desktop"].get("consecutiveFailures", 0) + 1)
+        except (ValueError, OSError):
+            pass
+    if isinstance(cancel, GameplayLease):
+        auth["gameplay"] = cancel.snapshot()
+    if auth:
+        result["authorization"] = auth
+    if stopped:
+        reason = cancel.reason if isinstance(cancel, GameplayLease) else None
+        if reason and reason[0] != "owner":
+            result.update(stopCode="gameplay." + reason[0], condition=reason[1])
+        elif cause in DESKTOP_STOPS:
+            result.update(stopCode="desktop." + cause, condition=DESKTOP_STOPS[cause])
+        elif pause_file is not None:
+            result.update(stopCode="worker.disconnected", condition="设备进程连接中断，未收到停止原因")
+        else:
+            result.update(stopCode="workbench.stop", condition="工作台已停止任务")
+    return result
+
+
+class PermitError(ValueError):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+class TemporaryServiceError(OSError):
+    pass
+
+
+def request_permit(token, task, nonce):
+    connection = http.client.HTTPSConnection("liaoban.onim.cloud", timeout=3)
+    try:
+        connection.request("POST", "/api/gameplay-permit",
+                           json.dumps({"task": task, "nonce": nonce, "maxLeaseMs": str(MAX_LEASE_MS)}),
+                           {"Content-Type": "application/json", "Authorization": "Bearer " + token})
+        response = connection.getresponse()
+        if response.status in (408, 429) or 500 <= response.status < 600:
+            raise TemporaryServiceError(f"授权服务暂不可用（HTTP {response.status}）")
+        if response.status != 200:
+            raise PermitError("denied", f"授权服务拒绝请求（HTTP {response.status}）")
+        data = response.read(8193)
+        if len(data) > 8192:
+            raise PermitError("invalid", "任务许可响应过大")
+        return json.loads(data)
+    finally:
+        connection.close()
+
+
+class GameplayLease:
+    def __init__(self, token, task, owner, trust=None, request=request_permit):
+        self.token, self.task, self.owner = token, task, owner
+        self.trust = trust if trust is not None else json.loads(TRUST.read_bytes())
+        self.request = request
+        self.closed = threading.Event()
+        self.deadline = 0.
+        self.lock = threading.RLock()
+        self.reason = None
+        self.stats = dict(lastSuccessAt=None, lastFailureAt=None, lastFailure=None,
+                          retryCount=0, consecutiveFailures=0, leaseMs=None)
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.stats)
+
+    def _failure(self, message):
+        self.stats.update(lastFailureAt=datetime.now(timezone.utc).isoformat(), lastFailure=message,
+                          consecutiveFailures=self.stats["consecutiveFailures"] + 1)
+
+    def _stop(self, code, message):
+        if self.reason is None:
+            self.reason = (code, message)
+        self.closed.set()
+
+    def _expire(self):
+        if self.stats["consecutiveFailures"]:
+            self._stop("network_expired", "任务授权到期，网络重试未恢复（" + self.stats["lastFailure"] + "）")
+        else:
+            self._stop("lease_expired", "任务许可已到期，未及时取得新许可")
+
+    def refresh(self):
+        start = time.monotonic()
+        challenge = secrets.token_hex(16)
+        reply = self.request(self.token, self.task, challenge)
+        if not isinstance(reply, dict):
+            raise PermitError("invalid", "任务许可响应格式无效")
+        if "signature" not in reply:
+            state = reply.get("state")
+            if state in DENIED:
+                raise PermitError(state, DENIED[state])
+            raise PermitError("denied", "会员任务授权已失效，请重新登录")
+        grant = unpack_signed(reply, self.trust["permit"])
+        if (grant.get("product"), grant.get("nonce"), grant.get("task"), grant.get("session"), grant.get("keyId")) != (
+                "liaoban-permit-v2", challenge, self.task, hashlib.sha256(self.token.encode()).hexdigest(), self.trust["keyId"]):
+            raise PermitError("mismatch", "任务许可不匹配")
+        duration = grant.get("leaseMs")
+        if type(duration) is not int or not 0 < duration <= MAX_LEASE_MS:
+            raise PermitError("invalid", "任务许可时长无效")
+        key = base64.b64decode(grant["contentKey"], validate=True)
+        if len(key) != 32:
+            raise PermitError("invalid", "内容密钥无效")
+        with self.lock:
+            now = time.monotonic()
+            # An in-flight response must never revive a closed or expired task.
+            if self.closed.is_set() or (self.deadline and now >= self.deadline) or now >= start + duration / 1000:
+                raise PermitError("lease_expired", "任务许可已到期，续期响应过晚")
+            self.deadline = start + duration / 1000
+            self.stats.update(lastSuccessAt=datetime.now(timezone.utc).isoformat(),
+                              consecutiveFailures=0, leaseMs=duration)
+        return key
+
+    def open(self, root):
+        # No navigation, protected content or device access before the first grant.
+        for attempt in range(3):
+            if self.owner.is_set():
+                self._stop("owner", "设备进程连接中断")
+                raise PermitError(*self.reason)
+            key = self._attempt(initial_retry=attempt < 2)
+            if key is not None or self.closed.is_set():
+                break
+            self.owner.wait(0.5)
+        if key is None:
+            raise PermitError(*self.reason)
+        activate(root, key, self.trust)
+        threading.Thread(target=self._renew, daemon=True).start()
+        return self
+
+    def _attempt(self, *, initial_retry=False):
+        with self.lock:
+            if self.stats["consecutiveFailures"]:
+                self.stats["retryCount"] += 1
+        try:
+            return self.refresh()
+        except PermitError as exc:
+            code, message = exc.code, str(exc)
+        except ssl.SSLCertVerificationError:
+            code, message = "certificate", "授权服务证书校验失败"
+        except (OSError, http.client.HTTPException) as exc:
+            code = "network"
+            message = (str(exc) if isinstance(exc, TemporaryServiceError) else
+                       "任务授权请求超时" if isinstance(exc, TimeoutError) else "任务授权网络连接失败")
+        except InvalidSignature:
+            code, message = "signature", "任务许可签名校验失败"
+        except Exception:
+            code, message = "invalid", "任务许可校验失败"
+        with self.lock:
+            if self.closed.is_set():
+                return
+            self._failure(message)
+            if code != "network" or (not self.deadline and not initial_retry):
+                self._stop(code, message)
+            elif self.deadline and time.monotonic() >= self.deadline:
+                self._expire()
+
+    def _renew(self):
+        while not self.is_set():
+            failures = self.stats["consecutiveFailures"]
+            delay = 0.5 if failures == 1 else 1 if failures == 2 else 2
+            if self.closed.wait(max(0, min(delay, self.deadline - time.monotonic()))) or self.is_set():
+                break
+            self._attempt()
+
+    def is_set(self):
+        with self.lock:
+            if not self.closed.is_set():
+                if self.owner.is_set():
+                    self._stop("owner", "设备进程连接中断")
+                elif time.monotonic() >= self.deadline:
+                    self._expire()
+            return self.closed.is_set()
+
+    def wait(self, seconds):
+        end = time.monotonic() + seconds
+        while not self.is_set():
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return False
+            self.closed.wait(min(0.05, remaining))
+        return True
