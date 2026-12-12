@@ -1,0 +1,352 @@
+"""Bounded task telemetry and device-local evidence for game connection failures."""
+
+from collections import deque
+import ctypes
+from datetime import datetime
+import os
+import re
+from threading import Event, Thread
+import time
+
+from packages.lb_core import adb, displays
+
+
+_OUTCOMES = {
+    "low_memory": ("安卓因内存不足结束了游戏", "若电脑内存充足，可增加该实例的内存，或减少同时运行的实例。"),
+    "crash": ("游戏应用崩溃", "请保留导出记录，结合异常类型和发生时的游戏场景排查。"),
+    "native": ("游戏原生代码崩溃", "请保留导出记录，对照崩溃信号、调用栈和游戏版本排查。"),
+    "anr": ("游戏无响应（ANR）", "检查当时的模拟器负载和游戏是否卡住。"),
+    "self": ("游戏进程自行退出", "检查是否有退出提示或游戏更新。"),
+    "requested": ("系统记录了停止应用的请求", "检查应用是否被手动关闭或被管理工具停止。"),
+    "background": ("游戏仍在运行，窗口未在前台", "检查模拟器内的弹窗或其他应用，切回游戏后重试。"),
+    "connected": ("复查时游戏仍在前台", "请检查窗口是否短暂切换，或模拟器截图组件是否异常。"),
+    "disconnected": ("模拟器连接已断开或发生变化", "确认对应的模拟器和 ADB 连接后重试。"),
+    "unknown": ("无法确定游戏退出原因", "请保留这条运行记录，结合发生时间和模拟器日志排查。"),
+}
+_REASONS = {1: "self", 3: "low_memory", 4: "crash", 5: "native", 6: "anr", 10: "requested"}
+_LOG = re.compile(r"^\s*(\d+\.\d+)\s+(\d+)\s+\d+\s+\w\s+(\w+)\s*:\s*(.*)$")
+_DISCONNECT = {"desktop.emulator_stopped", "desktop.address_changed", "desktop.disconnect",
+               "desktop.emulator_unavailable", "desktop.adb_offline"}
+SAMPLE_SECONDS = 10
+HISTORY_SECONDS = 120
+DIAGNOSTIC_SECONDS = 10
+
+
+class _PerformanceInfo(ctypes.Structure):
+    _fields_ = [("cb", ctypes.c_ulong)] + [
+        (key, ctypes.c_size_t) for key in (
+            "CommitTotal", "CommitLimit", "CommitPeak", "PhysicalTotal", "PhysicalAvailable",
+            "SystemCache", "KernelTotal", "KernelPaged", "KernelNonpaged", "PageSize")
+    ] + [(key, ctypes.c_ulong) for key in ("HandleCount", "ProcessCount", "ThreadCount")]
+
+
+def _host_memory():
+    if os.name != "nt":
+        return {}
+    info = _PerformanceInfo()
+    info.cb = ctypes.sizeof(info)
+    if not ctypes.windll.psapi.GetPerformanceInfo(ctypes.byref(info), info.cb):
+        return {}
+    unit = info.PageSize / 1048576
+    return dict(hostAvailableMiB=round(info.PhysicalAvailable * unit), hostTotalMiB=round(info.PhysicalTotal * unit),
+                commitMiB=round(info.CommitTotal * unit), commitLimitMiB=round(info.CommitLimit * unit))
+
+
+def _error_label(exc):
+    message = str(exc)
+    for pattern, label in (
+        ("超时|timed? ?out", "命令超时"), ("permission denied|not allowed|权限", "权限不足"),
+        ("offline|not found|设备离线", "设备离线或未找到"), ("unauthorized", "设备未授权"),
+        ("无法启动", "无法启动 ADB"), ("unknown command|unsupported|not supported", "命令不受支持")
+    ):
+        if re.search(pattern, message, re.I):
+            return label
+    code = re.search(r"设备命令失败（(-?\d+)）", message)
+    return f"命令失败（退出码 {code[1]}）" if code else "查询失败"
+
+
+def _memory_sample(device):
+    # One shell round trip. Match the exact main process, never a service or WebView child.
+    row = _host_memory()
+    package = device.package
+    if device.user != 0 or not displays.ONMYOJI_PACKAGE.fullmatch(package):
+        return dict(row, issue="游戏包名或安卓用户无法核对")
+    command = ("grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; "
+               f"ps -A -o PID,RSS,NAME | grep -F '{package}' || true")
+    try:
+        raw = adb._run(device.adb_path, "-s", device.serial, "shell", command, timeout=2).decode("utf8", "replace")
+    except adb.AdbError as exc:
+        return dict(row, issue=_error_label(exc))
+    for key, value in re.findall(r"(?m)^(MemTotal|MemAvailable):\s*(\d+)\s+kB", raw):
+        row["androidTotalMiB" if key == "MemTotal" else "androidAvailableMiB"] = round(int(value) / 1024)
+    proc = re.search(rf"(?m)^\s*(\d+)\s+(\d+)\s+{re.escape(package)}\s*$", raw)
+    if proc:
+        row.update(pid=int(proc[1]), gameRssMiB=round(int(proc[2]) / 1024))
+    else:
+        row["issue"] = "未取得主进程 RSS"
+    if "androidAvailableMiB" not in row:
+        row["issue"] = "未取得安卓可用内存" + ("、主进程 RSS" if not proc else "")
+    return row
+
+
+class TaskMonitor:
+    """Only the sampler thread touches ADB. The frame loop retains numbers, never pixels."""
+    def __init__(self, device, started):
+        self.device = device
+        self.started = started
+        self.stopped = Event()
+        self.samples = deque(maxlen=HISTORY_SECONDS // SAMPLE_SECONDS + 1)
+        self.frames = deque(maxlen=2048)
+
+    def start(self):
+        Thread(target=self._sample_loop, name="task-memory", daemon=True).start()
+
+    def _sample_loop(self):
+        while not self.stopped.is_set():
+            before = time.monotonic()
+            try:
+                row = _memory_sample(self.device)
+            except Exception:
+                row = dict(issue="内存采样失败")
+            now = time.monotonic()
+            if self.stopped.is_set():
+                return
+            self.samples.append(dict(seconds=round(now - self.started, 2), **row))
+            self.stopped.wait(max(0, SAMPLE_SECONDS - (now - before)))
+
+    def captured(self, seconds):
+        now = time.monotonic() - self.started
+        while self.frames and self.frames[0][0] < now - HISTORY_SECONDS:
+            self.frames.popleft()
+        self.frames.append([now, seconds * 1000, 0.])
+
+    def recognized(self, seconds):
+        if self.frames:
+            self.frames[-1][2] += seconds * 1000
+
+    def snapshot(self, elapsed):
+        cutoff = elapsed - HISTORY_SECONDS
+        samples = [row for row in self.samples.copy() if cutoff <= row["seconds"] <= elapsed + .01]
+        frames = [f for f in self.frames if cutoff <= f[0] <= elapsed + .01]
+        timing = dict(frames=len(frames))
+        if frames:
+            for index, key in ((1, "capture"), (2, "recognition")):
+                values = [f[index] for f in frames]
+                timing[key] = dict(meanMs=round(sum(values) / len(values), 1),
+                                   maxMs=round(max(values), 1), lastMs=round(values[-1], 1))
+        return dict(memoryHistory=samples, frameTiming=timing)
+
+
+def _result(kind, **data):
+    summary, advice = _OUTCOMES[kind]
+    return dict(kind=kind, summary=summary, advice=advice, **data)
+
+
+def _recent_exit(raw, package, user, zone, earliest, latest):
+    """MuMu includes service processes and even WebView children in a package dump."""
+    rows = []
+    for block in re.split(r"ApplicationExitInfo\s+#\d+\s*:", raw)[1:]:
+        proc = re.search(r"\bprocess=(\S+)", block)
+        owner = re.search(r"\buser=(\d+)", block)
+        if not proc or proc[1] != package or (owner and int(owner[1]) != user):
+            continue
+        stamp = re.search(r"\btimestamp=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)", block)
+        pid = re.search(r"\bpid=(\d+)", block)
+        reason = re.search(r"\breason=(\d+)(?: \(([A-Z0-9_ -]+)\))?", block)
+        if not (stamp and pid and reason):
+            continue
+        try:
+            at = datetime.fromisoformat(stamp[1] + zone)
+        except ValueError:
+            continue
+        if earliest <= at.timestamp() <= latest:
+            row = dict(at=at.isoformat(), pid=int(pid[1]), reason=int(reason[1]), label=reason[2] or "")
+            # Description, trace paths and process state strings can contain app data.
+            for key, value in re.findall(r"\b(status|subreason|pss|rss)=(-?\d+(?:\.\d+)?[KMG]?B?)\b", block):
+                row[key] = value
+            rows.append(row)
+    return max(rows, key=lambda r: datetime.fromisoformat(r["at"]), default=None)
+
+
+def _log_evidence(raw, package, user, earliest, latest, expected_pid):
+    """Keep only structured events and stack signatures, never arbitrary log messages."""
+    evidence = []
+    writers = {}
+    escaped = re.escape(package)
+    for line in raw.splitlines():
+        match = _LOG.match(line)
+        if not match or not earliest <= float(match[1]) <= latest:
+            continue
+        stamp, writer, tag, msg = match.groups()
+        pid = kind = label = None
+        if tag in ("am_crash", "am_anr", "am_kill", "am_proc_died"):
+            event = re.match(rf"\[{user},(\d+),{escaped}(?:,|\])", msg)
+            if event:
+                pid, label = event[1], tag
+                kind = {"am_crash": "crash", "am_anr": "anr"}.get(tag)
+        elif tag in ("lmkd", "lowmemorykiller"):
+            killed = re.search(rf"\bKill(?:ing)? ['\"]{escaped}['\"]\s*\((?:pid\s+)?(\d+)\)", msg, re.I)
+            if killed:
+                pid, label, kind = killed[1], tag + " kill", "low_memory"
+        elif tag == "ActivityManager":
+            died = re.match(rf"Process {escaped} \(pid (\d+)\) has died\b", msg)
+            if died:
+                pid, label = died[1], "ActivityManager · process died"
+        elif tag in ("DEBUG", "AndroidRuntime"):
+            if msg.startswith(("*** ***", "FATAL EXCEPTION", "Cmdline:", "Process:", "pid:")):
+                writers.pop(writer, None)
+            native = re.match(rf"pid:\s*(\d+),.*>>>\s*{escaped}\s*<<<", msg)
+            java = re.match(rf"Process:\s*{escaped},\s*PID:\s*(\d+)\b", msg)
+            if native or java:
+                pid = (native or java)[1]
+                writers[writer] = pid
+                kind = "native" if native else "crash"
+                label = "DEBUG · native crash" if native else "AndroidRuntime · crash"
+            elif writer in writers:
+                pid = writers[writer]
+                # Restrict symbols to library names / Java types; omit paths and arguments.
+                signature = re.match(r"(signal \d+ \([A-Z0-9_]+\)|(?:Caused by: )?[\w.$]+(?:Error|Exception))", msg)
+                frame = re.match(r"(#\d+\s+pc\s+[a-fA-F0-9]+)\s+\S*/([\w.+-]+\.so)\b", msg)
+                if signature:
+                    label = signature[1]
+                elif frame:
+                    label = f"{frame[1]} {frame[2]}"
+        if label and pid and (expected_pid is None or int(pid) == expected_pid):
+            evidence.append((float(stamp), int(pid), kind, label[:160]))
+    # A rapid restart can leave two different PIDs in the same time window.
+    if evidence and expected_pid is None:
+        newest = max(evidence, key=lambda row: row[0])[1]
+        evidence = [row for row in evidence if row[1] == newest]
+    return sorted(evidence, key=lambda row: row[0])
+
+
+def _input_focus(dump, display, package, user):
+    # FocusRequests also lists old requests. Only FocusedWindows describes the
+    # current input recipient on the bound logical display.
+    section = re.search(r"(?m)^[ \t]*FocusedWindows:[ \t]*\r?\n((?:[ \t]+displayId=.*(?:\n|$))*)", dump)
+    if not section:
+        return None
+    focused = re.search(rf"(?m)^[ \t]*displayId={display}, name='([^'\r\n]+)'", section[1])
+    if not focused:
+        return None
+    name = focused[1]
+    if name.lower().strip("<>") in ("none", "null"):
+        return None
+    if not re.search(rf"(?:^|\s){re.escape(package)}/", name):
+        return False
+    owner = re.search(rf"(?m)^\s*\d+: name={re.escape(name)}, [^\r\n]*\bdisplayId={display}, "
+                      r"[^\r\n]*\bownerUid=(\d+)\b", dump)
+    return int(owner[1]) // 100000 == user if owner else None
+
+
+def _collect(device, elapsed):
+    package, user = device.package, device.user
+    if not displays.ONMYOJI_PACKAGE.fullmatch(package) or user != 0:
+        return _result("unknown", missing=["游戏包名或安卓用户无法核对"])
+    started = time.monotonic()
+    missing = []
+    failures = {}
+    data = dict(package=package, missing=missing, failures=failures)
+
+    def query(name, *args, limit=1.2):
+        remaining = DIAGNOSTIC_SECONDS - (time.monotonic() - started)
+        if remaining > .05:
+            try:
+                raw = adb._run(device.adb_path, "-s", device.serial, *args, timeout=min(remaining, limit))
+                value = raw.decode("utf8", "replace").strip()
+                if value:
+                    return value
+                failures[name] = "命令返回为空"
+            except adb.AdbError as exc:
+                if args == ("get-state",) and re.search(r"device .*not found|device offline|unauthorized|no devices", str(exc), re.I):
+                    return "offline"
+                failures[name] = _error_label(exc)
+        else:
+            failures[name] = "已达到诊断总时限"
+        missing.append(name)
+        return ""
+
+    # Android's clock/zone need not match the Windows host. Never associate undated history.
+    clock = query("设备时间", "shell", "date", "+%s%3N%z")
+    sampled = time.monotonic()
+    if not clock:
+        state = query("ADB 连接状态", "get-state")
+        if state != "device":
+            return _result("disconnected" if state in ("offline", "unauthorized") else "unknown", **data)
+    def main_process():
+        processes = query("进程列表", "shell", "ps", "-A", "-o", "PID,NAME")
+        match = re.search(rf"^\s*(\d+)\s+{re.escape(package)}\s*$", processes, re.M)
+        if match:
+            return int(match[1])
+        return 0 if re.search(r"\bPID\s+NAME\b", processes) else None
+
+    pid = main_process()
+    if pid:
+        focus = _input_focus(query("窗口焦点", "shell", "dumpsys", "input"), device.display, package, user)
+        if focus is not None:
+            data["focused"] = focus
+    # Window removal can precede process death and Android's exit-info write.
+    # Allow one bounded recheck while a crash is still being recorded.
+    if data.get("focused") is not True and time.monotonic() - started < 1.5:
+        time.sleep(.35)
+        if pid:
+            current = main_process()
+            if current != pid:
+                data.pop("focused", None)
+                pid = current
+    if pid:
+        data.update(livePid=pid, process="主进程仍在运行")
+    else:
+        data["process"] = "未发现游戏主进程" if pid == 0 else "主进程状态未知"
+    clock_valid = bool(re.fullmatch(r"\d{13}[+-]\d{4}", clock))
+    # Prioritize exit info over the post-exit free memory reading and large logs.
+    if clock_valid:
+        history = query("退出记录", "shell", "dumpsys", "activity", "exit-info", package, limit=3)
+    mem = query("内存概况", "shell", "cat", "/proc/meminfo")
+    data["memoryKb"] = {key: int(value) for key, value in
+                        re.findall(r"(?m)^(MemTotal|MemAvailable|SwapTotal|SwapFree):\s*(\d+)\s+kB", mem)}
+    if not clock_valid:
+        if clock:
+            missing.append("设备时间格式不支持")
+        return _result("unknown", **data)
+    now, zone = int(clock[:13]) / 1000, clock[13:]
+    earliest = now - (sampled - started) - min(15, elapsed + .5)
+    events = query("系统事件", "logcat", "-d", "-v", "epoch", "-t", "2000", "-b", "events", "-b", "system",
+                   "-b", "main", "am_crash:I", "am_anr:I", "am_proc_died:I", "am_kill:I",
+                   "lmkd:I", "lowmemorykiller:I", "ActivityManager:I", "*:S", limit=2)
+    crashes = query("崩溃日志", "logcat", "-d", "-v", "epoch", "-t", "1500", "-b", "crash",
+                    "DEBUG:I", "AndroidRuntime:E", "*:S", limit=2)
+    latest = now + (time.monotonic() - sampled) + .5
+    row = _recent_exit(history, package, user, zone, earliest, latest)
+    if pid and row and row["pid"] != pid:
+        # A different PID's exit cannot explain a live game's focus loss.
+        row = None
+    if row:
+        data["exit"] = row
+    log = _log_evidence(events + "\n" + crashes, package, user, earliest, latest, pid or (row and row["pid"]))
+    if log:
+        data["evidence"] = [f"{stamp:.3f}  PID {p}  {label}" for stamp, p, _, label in log[:36]]
+    if pid and not row and not any(k for _, _, k, _ in log):
+        kind = {True: "connected", False: "background"}.get(data.get("focused"), "unknown")
+        return _result(kind, **data)
+    if row:
+        data.pop("livePid", None)
+        data["process"] = "系统已记录主进程退出"
+    kind = _REASONS.get(row["reason"]) if row else None
+    if not kind and (not row or row["reason"] in (0, 2, 13)):
+        clues = {k for _, _, k, _ in log}
+        kind = next((k for k in ("low_memory", "native", "crash", "anr") if k in clues), None)
+    return _result(kind or "unknown", **data)
+
+
+def diagnose(device, failure, stop_code, elapsed):
+    if stop_code in _DISCONNECT:
+        # The old endpoint may already belong to another instance.
+        return _result("disconnected")
+    if stop_code or not isinstance(failure, adb.AdbError) or device is None:
+        return None
+    try:
+        return _collect(device, elapsed)
+    except Exception:
+        # The original task report must survive device, vendor and parsing errors.
+        return _result("unknown", missing=["诊断采集失败"])
