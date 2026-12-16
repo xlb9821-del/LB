@@ -1,0 +1,69 @@
+"""Return a full (F) or thumbnail (T) RGBA frame of the front MuMu tab."""
+
+import os
+import sys
+import time
+
+import cv2
+import numpy as np
+
+from packages.lb_core.mumu_pixels import MuMuPreviewPixels
+
+
+def preview_frame(pixels, thumbnail=False):
+    target_w, target_h = (384, 216) if thumbnail else (640, 360)
+    # Let short tab changes settle without flashing or ending the stream. For
+    # longer gaps, send a transparent frame. Real frames are always opaque,
+    # including black loading screens and the bars beside portrait apps.
+    for attempt in range(4):
+        if attempt:
+            time.sleep(0.04)
+        raw = pixels.grab()
+        if raw is not None:
+            break
+    else:
+        return np.zeros((target_h, target_w, 4), dtype=np.uint8)
+
+    width, height = pixels.size
+    bottom_up = np.ctypeslib.as_array(raw).reshape(height, width, 4)
+    scale = min(target_w / width, target_h / height)
+    w, h = max(1, round(width * scale)), max(1, round(height * scale))
+    small = cv2.resize(bottom_up, (w, h), interpolation=cv2.INTER_LINEAR)
+    if (w, h) == (target_w, target_h):
+        rgba = cv2.flip(small, 0)
+    else:
+        rgba = np.zeros((target_h, target_w, 4), dtype=np.uint8)
+        x, y = (target_w - w) // 2, (target_h - h) // 2
+        rgba[y:y+h, x:x+w] = small[::-1]
+    rgba[:, :, 3] = 255
+    return rgba
+
+
+def main():
+    import ctypes
+    import json
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        # The vendor DLL writes diagnostics to process stdout. Keep the frame pipe binary.
+        output = stack.enter_context(os.fdopen(os.dup(sys.stdout.fileno()), "wb"))
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        kernel = ctypes.windll.kernel32
+        kernel.GetStdHandle.restype = ctypes.c_void_p
+        kernel.SetStdHandle.argtypes = [ctypes.c_ulong, ctypes.c_void_p]
+        kernel.SetStdHandle(-11, kernel.GetStdHandle(-12))
+        source = json.loads(sys.stdin.buffer.readline())
+        pixels = stack.enter_context(MuMuPreviewPixels(source["mumu"]))
+        while (request := sys.stdin.buffer.read(1)) in (b"F", b"T"):
+            output.write(memoryview(preview_frame(pixels, thumbnail=request == b"T")))
+            output.flush()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (BrokenPipeError, EOFError):
+        pass
+    except Exception as exc:
+        print(f"LB_PREVIEW_ERROR {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
