@@ -1,0 +1,417 @@
+"""MuMu game surface, foreground preview and gesture-local mouse shielding."""
+
+from contextlib import contextmanager, nullcontext
+import ctypes as ct
+from ctypes import wintypes as wt
+from dataclasses import dataclass
+from functools import cache
+from pathlib import PureWindowsPath
+from threading import Event, Thread
+import time
+
+from . import displays
+from .adb import AdbError
+from .screenshots import require_landscape_16_9
+
+
+@dataclass
+class _ShieldStatus:
+    # The worker may retire the shield while the ADB command is still running.
+    state: str = "未建立"
+
+
+class _MuMuCapture:
+    def __init__(self, mumu):
+        self.mumu = mumu
+        self.handle = 0
+        self.size = None
+        self.buffer = None
+
+    def __enter__(self):
+        dll = self.dll = ct.CDLL(self.mumu["dll"])
+        integer = ct.c_int
+        dll.nemu_connect.argtypes = [ct.c_wchar_p, integer]
+        dll.nemu_disconnect.argtypes = [integer]
+        dll.nemu_get_display_id.argtypes = [integer, ct.c_char_p, integer]
+        dll.nemu_capture_display.argtypes = [integer, ct.c_uint, integer, ct.POINTER(integer),
+                                              ct.POINTER(integer), ct.POINTER(ct.c_ubyte)]
+        self.handle = dll.nemu_connect(self.mumu["root"], self.mumu["index"])
+        if self.handle <= 0:
+            raise AdbError("无法连接所选 MuMu 实例的截图组件。")
+        return self
+
+    def __exit__(self, *_):
+        if self.handle > 0:
+            self.dll.nemu_disconnect(self.handle)
+            self.handle = 0
+
+    def _dimensions(self, display):
+        w, h = ct.c_int(), ct.c_int()
+        if self.dll.nemu_capture_display(self.handle, display, 0, ct.byref(w), ct.byref(h), None):
+            return None
+        size = w.value, h.value
+        return size if all(0 < n <= 8192 for n in size) else None
+
+    def _capture(self, display, size):
+        if self.size != size:
+            self.buffer = (ct.c_ubyte * (size[0] * size[1] * 4))()
+            self.size = size
+        w, h = map(ct.c_int, size)
+        if (self.dll.nemu_capture_display(self.handle, display, len(self.buffer), ct.byref(w), ct.byref(h), self.buffer)
+                or (w.value, h.value) != size):
+            return None
+        return self.buffer
+
+
+class MuMuPreviewPixels(_MuMuCapture):
+    """Follow the front tab. A transition can temporarily have no usable frame."""
+
+    def grab(self):
+        # MuMu resolves "default" to this instance's front tab, which can be
+        # a nonzero display. Never substitute the game or a fixed display ID.
+        resolve = self.dll.nemu_get_display_id
+        display = resolve(self.handle, b"default", 0)
+        if display < 0:
+            return None
+        size = self._dimensions(display)
+        if size is None:
+            return None
+        raw = self._capture(display, size)
+        if raw is None or resolve(self.handle, b"default", 0) != display:
+            return None
+        return raw
+
+
+class AdbPixels:
+    """Capture the physical screen for the bound Android logical display."""
+
+    display = None  # No SDK renderer ID in an ADB connection.
+
+    def __init__(self, adb_path, serial, binding, window):
+        self.adb_path, self.serial = adb_path, serial
+        self.package, self.user, self.logical, _ = binding
+        self.window = window
+        self.size = None
+
+    def read(self):
+        import cv2
+        from .materials import CANVAS_SIZE
+
+        target = displays._window(self.adb_path, self.serial)
+        if (target["package"], target["user_id"], target["display_id"]) != (self.package, self.user, self.logical):
+            raise AdbError("游戏或显示屏已切换，请重新连接。")
+        image = displays.adb_pixels(self.adb_path, self.serial, target)
+        self.size = image.shape[1], image.shape[0]
+        require_landscape_16_9(*self.size)
+        if self.size != (target["width"], target["height"]):
+            raise AdbError("ADB 截图和游戏尺寸不一致，请重新连接。")
+        if self.size != CANVAS_SIZE:
+            image = cv2.resize(image, CANVAS_SIZE, interpolation=cv2.INTER_LANCZOS4)
+        return image
+
+    def shield_mouse(self, duration_ms):
+        if not self.window or not self.size:
+            return nullcontext(_ShieldStatus("缺少窗口信息"))
+        if self.logical != 0:
+            return nullcontext(_ShieldStatus("非主显示屏"))
+        return _gesture_shield(self.window, self.size, duration_ms)
+
+
+class MuMuPixels(_MuMuCapture):
+    """Game capture stays pinned to the original package, display and size."""
+
+    def __init__(self, mumu, package, expected_display=None):
+        super().__init__(mumu)
+        self.package = package.encode("ascii")
+        self.expected_display = expected_display
+        self._touch = None
+        self.pinned_size = None
+
+    def __enter__(self):
+        super().__enter__()
+        try:
+            self.display = self.dll.nemu_get_display_id(self.handle, self.package, 0)
+            if self.display < 0 and self.expected_display is None:
+                raise displays.GameWindowPending("正在等待 MuMu 中的阴阳师画面。")
+            if self.display < 0 or self.expected_display is not None and self.display != self.expected_display:
+                raise AdbError("MuMu 游戏画面已切换，请重新连接。")
+            self._touch = self._bind_touch()
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def _bind_touch(self):
+        # Only the Android 15 primary display has been verified to take the
+        # original landscape coordinates directly. Older DLLs can rotate them.
+        dll_path = PureWindowsPath(self.mumu["dll"])
+        if self.display != 0 or not dll_path.match("nx_device/15.0/shell/sdk/external_renderer_ipc.dll"):
+            return None
+        try:
+            down = self.dll.nemu_input_event_touch_down
+            up = self.dll.nemu_input_event_touch_up
+        except AttributeError:
+            return None
+        down.argtypes, up.argtypes = [ct.c_int] * 4, [ct.c_int] * 2
+        down.restype = up.restype = ct.c_int
+        return down, up
+
+    @property
+    def supports_touch(self):
+        return self._touch is not None
+
+    def reconnect(self):
+        # Only reconnect while reading. Never restart a gesture after dispatch.
+        self.__exit__(None, None, None)
+        self.pinned_size = None
+        self.__enter__()
+
+    def bind_touch(self, size=None):
+        """Pin once after connecting, or revalidate after a suspected change."""
+        self.pinned_size = None
+        if not self._touch:
+            raise AdbError("纯 SDK 需要支持触控的 MuMu Android 15.0 主屏，请切换到 ADB 模式。")
+        # When acquiring the first screenshot we just resolved the package in __enter__.
+        if self.handle <= 0 or (size is not None and
+                self.dll.nemu_get_display_id(self.handle, self.package, 0) != self.display):
+            raise AdbError("MuMu 游戏显示屏已切换，已停止手势，请重新连接。")
+        actual = self._dimensions(self.display)
+        if actual is None or (size is not None and actual != size) or (self.size and self.size != actual):
+            raise AdbError("MuMu 游戏分辨率已变化，已停止手势，请重新连接。")
+        require_landscape_16_9(*actual)
+        if self.dll.nemu_get_display_id(self.handle, b"default", 0) != self.display:
+            raise displays.GameWindowPending("阴阳师未在 MuMu 前台，已停止手势，请切回游戏。")
+        self.pinned_size = actual
+
+    def touch(self, start, end, duration_ms):
+        down, up = self._touch
+        def send(fn, action, *point):
+            try:
+                code = fn(self.handle, self.display, *point)
+            except (OSError, ct.ArgumentError) as exc:
+                raise AdbError(f"MuMu SDK {action}失败，手势未重发。") from exc
+            if code:
+                raise AdbError(f"MuMu SDK {action}失败（{code}），手势未重发。")
+
+        # A failed IPC call can still have reached the guest. Always release,
+        # even on interruption, and never replay the gesture through ADB.
+        try:
+            send(down, "按下", *start)
+            duration = duration_ms / 1000
+            if start == end:
+                time.sleep(duration)
+                return
+            # Repeated down updates the same contact. Use absolute deadlines
+            # so a late frame skips ahead instead of lengthening the swipe.
+            began = time.perf_counter()
+            previous = start
+            frame = 0
+            while True:
+                elapsed = time.perf_counter() - began
+                frame = max(frame + 1, int(elapsed * 60) + 1)
+                due = min(duration, frame / 60)
+                if due > elapsed:
+                    time.sleep(due - elapsed)
+                elapsed = time.perf_counter() - began
+                if due == duration or elapsed >= duration:
+                    if previous != end:
+                        send(down, "滑动", *end)
+                    break
+                point = tuple(round(a + (b - a) * elapsed / duration) for a, b in zip(start, end))
+                if point != previous:
+                    send(down, "滑动", *point)
+                    previous = point
+        finally:
+            send(up, "松开")
+
+    def grab(self):
+        if self.pinned_size:
+            # The capture itself returns width and height. No extra IPC to
+            # resolve the package, front tab or dimensions on the hot path.
+            raw = self._capture(self.display, self.pinned_size)
+            if raw is None:
+                raise AdbError("SDK 取帧失败或游戏尺寸已变化。")
+            return raw
+        if self.dll.nemu_get_display_id(self.handle, self.package, 0) != self.display:
+            raise AdbError("MuMu 游戏显示屏已切换，请重新连接。")
+        size = self._dimensions(self.display)
+        if size is None:
+            raise AdbError("无法读取游戏画面尺寸。")
+        require_landscape_16_9(*size)
+        if self.size is not None and size != self.size:
+            raise AdbError("游戏分辨率已变化，请重新连接。")
+        raw = self._capture(self.display, size)
+        if raw is None or self.dll.nemu_get_display_id(self.handle, self.package, 0) != self.display:
+            raise AdbError("读取过程中游戏画面已变化，请重新连接。")
+        return raw
+
+    def read(self):
+        import cv2
+        import numpy as np
+        from .materials import CANVAS_SIZE
+
+        raw = self.grab()
+        width, height = self.size
+        bottom_up = np.ctypeslib.as_array(raw).reshape(height, width, 4)
+        image = cv2.cvtColor(bottom_up[::-1], cv2.COLOR_RGBA2BGR)
+        if self.size != CANVAS_SIZE:
+            image = cv2.resize(image, CANVAS_SIZE, interpolation=cv2.INTER_LANCZOS4)
+        return image
+
+    def shield_mouse(self, duration_ms):
+        # Native capture can follow the game even when MuMu is showing another tab.
+        window = self.mumu.get("window")
+        if not window or not (self.pinned_size or self.size):
+            return nullcontext(_ShieldStatus("缺少窗口信息"))
+        if self.pinned_size:
+            return _gesture_shield(window, self.pinned_size, duration_ms)
+        try:
+            foreground = self.dll.nemu_get_display_id(self.handle, b"default", 0)
+        except OSError:
+            return nullcontext(_ShieldStatus("无法查询前台标签"))
+        if foreground != self.display:
+            return nullcontext(_ShieldStatus("前台标签不匹配"))
+        return _gesture_shield(window, self.size, duration_ms)
+
+
+@cache
+def _shield_api():
+    api = ct.WinDLL("user32", use_last_error=True)
+
+    def bind(name, result, *args):
+        fn = getattr(api, name)
+        fn.restype, fn.argtypes = result, args
+
+    bind("SetThreadDpiAwarenessContext", wt.HANDLE, wt.HANDLE)
+    bind("GetWindowThreadProcessId", wt.DWORD, wt.HWND, ct.POINTER(wt.DWORD))
+    bind("GetAncestor", wt.HWND, wt.HWND, wt.UINT)
+    bind("IsWindowVisible", wt.BOOL, wt.HWND)
+    bind("IsIconic", wt.BOOL, wt.HWND)
+    bind("GetClientRect", wt.BOOL, wt.HWND, ct.POINTER(wt.RECT))
+    bind("ClientToScreen", wt.BOOL, wt.HWND, ct.POINTER(wt.POINT))
+    bind("GetWindow", wt.HWND, wt.HWND, wt.UINT)
+    bind("GetWindowLongW", wt.LONG, wt.HWND, ct.c_int)
+    bind("CreateWindowExW", wt.HWND, wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+         ct.c_int, ct.c_int, ct.c_int, ct.c_int, wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID)
+    bind("SetLayeredWindowAttributes", wt.BOOL, wt.HWND, wt.DWORD, wt.BYTE, wt.DWORD)
+    bind("SetWindowPos", wt.BOOL, wt.HWND, wt.HWND, ct.c_int, ct.c_int, ct.c_int, ct.c_int, wt.UINT)
+    bind("PeekMessageW", wt.BOOL, wt.LPMSG, wt.HWND, wt.UINT, wt.UINT, wt.UINT)
+    bind("DispatchMessageW", ct.c_ssize_t, wt.LPMSG)
+    bind("DestroyWindow", wt.BOOL, wt.HWND)
+    api.DwmGetWindowAttribute = ct.WinDLL("dwmapi").DwmGetWindowAttribute
+    bind("DwmGetWindowAttribute", wt.LONG, wt.HWND, wt.DWORD, wt.LPVOID, wt.DWORD)
+    return api
+
+
+def _client_bounds(api, hwnd):
+    rect, origin = wt.RECT(), wt.POINT()
+    if api.GetClientRect(hwnd, ct.byref(rect)) and api.ClientToScreen(hwnd, ct.byref(origin)):
+        return origin.x, origin.y, rect.right, rect.bottom
+    return None
+
+
+def _render_bounds(api, window, size):
+    pid, main, render = window
+    for hwnd in (main, render):
+        actual = wt.DWORD()
+        api.GetWindowThreadProcessId(hwnd, ct.byref(actual))
+        if actual.value != pid or api.GetAncestor(hwnd, 2) != main:  # GA_ROOT
+            return None
+    cloaked = wt.DWORD()
+    if (api.IsIconic(main) or not api.IsWindowVisible(render)
+            or (api.DwmGetWindowAttribute(main, 14, ct.byref(cloaked), ct.sizeof(cloaked)) == 0
+                and cloaked.value)):  # DWMWA_CLOAKED, e.g. a different virtual desktop
+        return None
+    bounds, parent = _client_bounds(api, render), _client_bounds(api, main)
+    if not bounds or not parent:
+        return None
+    x, y, width, height = bounds
+    left, top, outer_width, outer_height = parent
+    w, h = size
+    # Validate the original render surface, before Windows clips its edges.
+    if min(width, height, w, h) <= 0 or abs(width * h - height * w) > 2 * max(w, h):
+        return None
+    # At 150% DPI MuMu can round the child's bottom one pixel past its
+    # parent. The independent popup must reproduce Windows' client clipping.
+    # Larger discrepancies still indicate a resize in progress.
+    right, bottom = left + outer_width, top + outer_height
+    if max(left - x, top - y, x + width - right, y + height - bottom) > 2:
+        return None
+    x1, y1 = max(x, left), max(y, top)
+    x2, y2 = min(x + width, right), min(y + height, bottom)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2 - x1, y2 - y1
+
+
+def _shield_worker(window, size, duration_ms, ready, stop, status):
+    """Own the popup on a short-lived thread. Never attach to MuMu's input queue."""
+    hwnd = None
+    try:
+        api = _shield_api()
+        if not api.SetThreadDpiAwarenessContext(-4):  # PER_MONITOR_AWARE_V2
+            return
+        bounds = _render_bounds(api, window, size)
+        if not bounds or stop.is_set():
+            status.state = "窗口校验未通过"
+            return
+        # LAYERED | TOOLWINDOW | NOACTIVATE. SS_NOTIFY makes the stock static
+        # control hit-testable. Alpha zero would also pass through mouse events.
+        hwnd = api.CreateWindowExW(0x08080080, "STATIC", None, 0x80000104,
+                                   *bounds, None, None, None, None)
+        if not hwnd or not api.SetLayeredWindowAttributes(hwnd, 0, 1, 2):
+            return
+        main = window[1]
+        above = api.GetWindow(main, 3)  # GW_HWNDPREV
+        flags = 0x10 | 0x40 | 0x200  # NOACTIVATE | SHOWWINDOW | NOOWNERZORDER
+        if above == hwnd:
+            flags |= 0x4  # NOZORDER
+        elif api.GetWindowLongW(main, -20) & 8:  # WS_EX_TOPMOST
+            above = above or -1
+        elif above and api.GetWindowLongW(above, -20) & 8:
+            above = None  # top of the ordinary windows, below all topmost ones
+        if stop.is_set() or not api.SetWindowPos(hwnd, above, *bounds, flags):
+            return
+        # A stalled ADB command cannot keep the game covered until its 8 s timeout.
+        deadline = time.monotonic() + duration_ms / 1000 + 0.5
+        message = wt.MSG()
+        while not stop.is_set() and time.monotonic() < deadline:
+            if api.GetWindow(hwnd, 2) != main or _render_bounds(api, window, size) != bounds:
+                break  # Lost adjacency, moved, minimized or changed instance.
+            if not ready.is_set():
+                status.state = "已建立"
+                ready.set()
+            for _ in range(32):
+                if not api.PeekMessageW(ct.byref(message), None, 0, 0, 1):
+                    break
+                api.DispatchMessageW(ct.byref(message))
+            stop.wait(0.016)
+    except (OSError, AttributeError):
+        # Missing Windows capabilities must not prevent the normal ADB input.
+        pass
+    finally:
+        if ready.is_set() and not stop.is_set():
+            status.state = "提前撤除"
+        if hwnd:
+            api.DestroyWindow(hwnd)
+        ready.set()
+
+
+@contextmanager
+def _gesture_shield(window, size, duration_ms):
+    ready, stop = Event(), Event()
+    status = _ShieldStatus()
+    thread = Thread(target=_shield_worker, args=(window, size, duration_ms, ready, stop, status), daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:
+        yield status  # Still send the gesture if the OS cannot allocate a thread.
+        return
+    try:
+        if not ready.wait(0.1):
+            stop.set()  # Never show a late shield during the next operation.
+            status = _ShieldStatus("启动超时")
+        yield status
+    finally:
+        stop.set()
+        thread.join(timeout=0.1)
