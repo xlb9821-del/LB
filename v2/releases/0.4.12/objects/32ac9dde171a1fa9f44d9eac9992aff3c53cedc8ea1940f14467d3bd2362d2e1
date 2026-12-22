@@ -1,0 +1,217 @@
+"""One MiniTouch process per input job, driven over the selected MuMu's ADB pipe."""
+
+from contextlib import suppress
+import hashlib
+from pathlib import Path
+from queue import Empty, Queue
+import re
+import secrets
+import subprocess
+from threading import Thread
+
+from . import adb, displays, emulators
+
+MAX_GESTURE_MS = 30000
+BINARY = Path(__file__).resolve().parents[2] / "assets/minitouch/minitouch-x86_64"
+SHA256 = "d9c451e82d866442a0f0419e179da0c5ada85423adb5c3b42de4db9daa88ba38"
+
+
+def _rotation(dump):
+    # Only the active physical viewport of the primary Android display can
+    # receive events from this touchscreen. Never infer rotation from aspect.
+    found = set()
+    for entry in re.findall(r"DisplayViewport\{([^}]+)\}", dump):
+        if not re.search(r"\bdisplayId=0\b", entry) or not re.search(r"\buniqueId=['\"]local:", entry):
+            continue
+        if re.search(r"\b(?:valid|isActive)=false\b", entry):
+            continue
+        if value := re.search(r"\borientation=([0-3])\b", entry):
+            found.add(int(value[1]))
+    if len(found) != 1:
+        raise adb.AdbError("MiniTouch 无法确认主屏旋转方向，请重新接管。")
+    return found.pop()
+
+
+def _coordinates(point, size, rotation, bounds):
+    x, y = point
+    w, h = size
+    if not (0 <= x < w and 0 <= y < h):
+        raise adb.AdbError("MiniTouch 手势超出画面，已停止操作。")
+    # The kernel axis maxima are inclusive. MuMu typically reports w and h,
+    # while other touch drivers may use w-1 and h-1.
+    a, b = bounds
+    # The range was checked on startup. Do not rescale neighbouring pixels:
+    # rounding at the centre could turn a one-pixel movement into two.
+    return ((x, y), (a-y, x), (a-x, b-y), (y, b-x))[rotation]
+
+
+def _commands(start, end, duration, position_at, settle_ms, transform):
+    """Queue a single contact including its release. All waits run on Android."""
+    moving = duration - settle_ms
+    if not 0 < moving <= duration <= MAX_GESTURE_MS:
+        raise adb.AdbError("MiniTouch 手势时长无效。")
+    previous = transform(start)
+    last_ms = 0
+    lines = [f"d 0 {previous[0]} {previous[1]} 0", "c"]
+    if start != end:
+        # Accumulate absolute 60 Hz deadlines to avoid rounding drift, skip
+        # unchanged samples and stop sending MOVE as soon as we reach the end.
+        final = transform(end)
+        for step in range(1, (moving * 60 + 999) // 1000 + 1):
+            at = min(moving, round(step * 1000 / 60))
+            t = at / moving
+            if at == moving:
+                point = final
+            elif position_at is not None:
+                point = transform(position_at(t))
+            else:
+                point = transform(tuple(round(a + (b-a)*t) for a, b in zip(start, end)))
+            if point != previous:
+                lines.extend((f"w {at-last_ms}", f"m 0 {point[0]} {point[1]} 0", "c"))
+                last_ms, previous = at, point
+            if point == final:
+                break
+    if duration > last_ms:
+        lines.append(f"w {duration-last_ms}")
+    # In verbose mode the trailing zero wait prints a unique line *after*
+    # the UP commit. It confirms command processing, not game acceptance.
+    lines.extend(("u 0", "c", "w 0"))
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
+class MiniTouch:
+    def __init__(self, executable, serial, mumu, package, size):
+        self.executable, self.serial, self.mumu = executable, serial, mumu
+        self.package, self.size = package, tuple(size)
+        self.process = self.reader = None
+        self.events = Queue()
+        self.rotation = self.bounds = None
+
+    def _run(self, *args):
+        return adb._run(self.executable, "-s", self.serial, *args, timeout=5)
+
+    def _check_instance(self):
+        match = next((row for row in emulators.discover_mumu_instances(self.executable)
+                      if row["mumu"]["root"] == self.mumu["root"]
+                      and row["mumu"]["index"] == self.mumu["index"]), None)
+        if not match or match["status"] != "running" or match["address"] != self.serial:
+            raise adb.AdbError("MiniTouch 的 MuMu 实例或 ADB 地址已变化，请重新接管。")
+
+    def verify(self):
+        self._check_instance()
+        target = displays._window(self.executable, self.serial)
+        if (target["package"], target["user_id"], target["display_id"]) != (self.package, 0, 0) or not target["window_focused"]:
+            raise displays.GameWindowPending("MiniTouch 未找到已绑定的游戏主屏，请切回游戏。")
+        if (target["width"], target["height"]) != self.size:
+            raise adb.AdbError("MiniTouch 与 SDK 画面尺寸不一致，请重新接管。")
+        rotation = _rotation(self._run("shell", "dumpsys", "display").decode("utf8", "replace"))
+        if self.rotation is not None and rotation != self.rotation:
+            raise adb.AdbError("MiniTouch 屏幕方向已变化，请重新接管。")
+        self.rotation = rotation
+
+    def start(self):
+        if not self.executable:
+            raise adb.AdbError("MiniTouch 未找到 ADB，请在设置中选择模拟器的 adb.exe。")
+        if not self.serial or not adb._valid_endpoint(self.serial):
+            raise adb.AdbError("MiniTouch 需要 MuMu 的 ADB 调试地址，请开启 ADB 后重新接管。")
+        if not BINARY.is_file() or hashlib.sha256(BINARY.read_bytes()).hexdigest() != SHA256:
+            raise adb.AdbError("MiniTouch 组件缺失或损坏，请修复寮伴。")
+        self._check_instance()
+        try:
+            adb._run(self.executable, "connect", self.serial, timeout=5)
+            self.verify()
+            if self._run("shell", "getprop", "ro.product.cpu.abi").strip() != b"x86_64":
+                raise adb.AdbError("MiniTouch 当前仅支持 x86_64 的 MuMu 实例。")
+            self._launch()
+        except (adb.AdbError, OSError) as exc:
+            self.close()
+            raise adb.AdbError(f"MiniTouch 未就绪，请检查 MuMu 的 ADB 调试和游戏窗口。{exc}") from exc
+
+    def _launch(self):
+        # Per-job file, no root, no public socket and no shared port forward.
+        # Unlink the file immediately after starting the process.
+        path = "/data/local/tmp/liaoban-mt-" + secrets.token_hex(10)
+        try:
+            self._run("push", str(BINARY), path)
+            self.process = subprocess.Popen(
+                [self.executable, "-s", self.serial, "shell", "-T",
+                 f"chmod 700 {path} && exec {path} -i -v"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                bufsize=0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.reader = Thread(target=self._read, args=(self.process.stdout,), daemon=True)
+            self.reader.start()
+            header = self._receive(5)
+            if not isinstance(header, tuple):
+                raise adb.AdbError("MiniTouch 未收到触摸屏参数。")
+            self.bounds = header
+            axes = self.size[::-1] if self.rotation % 2 else self.size
+            if any(limit not in (extent, extent-1) for limit, extent in zip(header, axes)):
+                raise adb.AdbError("MiniTouch 坐标范围与主屏方向或分辨率不匹配。")
+        finally:
+            self._run("shell", "rm", "-f", path)
+
+    def _read(self, stream):
+        version = bounds = None
+        try:
+            for line in stream:
+                line = line.strip()
+                if line.startswith(b"v "):
+                    version = line
+                elif fields := re.fullmatch(rb"\^ [1-9]\d* (\d+) (\d+) \d+", line):
+                    bounds = int(fields[1]), int(fields[2])
+                elif re.fullmatch(rb"\$ [1-9]\d*", line):
+                    self.events.put(bounds if version == b"v 1" else None)
+                elif line == b"Waiting 0 ms":
+                    self.events.put("released")
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.events.put(None)
+
+    def _receive(self, timeout):
+        try:
+            result = self.events.get(timeout=timeout)
+        except Empty as exc:
+            raise adb.AdbError("MiniTouch 响应超时，已停止操作，手势未重发。") from exc
+        if result is None:
+            raise adb.AdbError("MiniTouch 连接已断开或协议不兼容，手势未重发。")
+        return result
+
+    def touch(self, start, end, duration, *, position_at=None, settle_ms=0):
+        if not self.process or self.process.poll() is not None:
+            raise adb.AdbError("MiniTouch 连接已断开，请重新接管，手势未重发。")
+        data = _commands(start, end, duration, position_at, settle_ms,
+                         lambda p: _coordinates(p, self.size, self.rotation, self.bounds))
+        try:
+            # Keep the timeout active even if the ADB pipe stops accepting data.
+            sender = Thread(target=self._write, args=(self.process.stdin, data), daemon=True)
+            sender.start()
+            if self._receive(duration / 1000 + 2) != "released":
+                raise adb.AdbError("MiniTouch 未确认松开，手势未重发。")
+        except BaseException:
+            # Closing stdin triggers MiniTouch's own contact reset on EOF.
+            self.close()
+            raise
+
+    def _write(self, stream, data):
+        try:
+            if stream.write(data) == len(data):
+                return
+        except (OSError, ValueError):
+            pass
+        self.events.put(None)
+
+    def close(self):
+        proc, self.process = self.process, None
+        if not proc:
+            return
+        with suppress(OSError):
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+        if self.reader:
+            self.reader.join(timeout=1)
+        proc.stdout.close()
